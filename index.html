@@ -1,0 +1,1397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#050b14">
+<title>Undertow</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#050b14;overflow:hidden;
+    -webkit-user-select:none;-moz-user-select:none;-ms-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;touch-action:none;overscroll-behavior:none;}
+  #c{display:block;width:100%;height:100%;touch-action:none;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+/* Undertow - a gravity-steered marble escape. Single file, no external assets. */
+
+/* ---------------- constants ---------------- */
+var R = 320;            // chamber radius, room units
+var BALL_R = 17;
+var GRAV = 1950;
+var MAX_SPEED = 950;
+var STEP = 1 / 120;     // fixed physics step (refresh-rate independent)
+var WALL_BOUNCE = 0.42;
+var WALL_FRICTION = 0.86;
+var SUBMERGE_GRACE = 2.7;  // seconds of air: long enough to dive, short enough to hurt
+var AIR_RECOVER = 2.2;     // air comes back this much faster above the surface
+var FOOD_R = 13;           // the morsel
+var ROLL_DAMP = 0.34;      // rolling friction (per second)
+var WATER_DRAG = 2.4;      // extra drag while submerged
+var WATER_GRAV = 0.84;     // buoyancy: you sink slower than you fall
+var REST_MIN = 58;         // below this impact speed a wall contact just stops you
+
+var canvas = document.getElementById("c");
+var ctx = canvas.getContext("2d", { alpha: false });
+
+var W = 0, H = 0, DPR = 1, CX = 0, CY = 0, SCALE = 1;
+
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function len(x, y) { return Math.sqrt(x * x + y * y); }
+function rand(a, b) { return a + Math.random() * (b - a); }
+function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+function nowMs() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
+
+function roomToScreen(x, y) { return { x: CX + x * SCALE, y: CY + y * SCALE }; }
+function screenToRoom(x, y) { return { x: (x - CX) / SCALE, y: (y - CY) / SCALE }; }
+
+/* ---------------- audio (synthesized, no assets) ---------------- */
+var Audio1 = (function () {
+  var actx = null, master = null, muted = false, ready = false;
+  function ensure() {
+    if (actx) return actx;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      actx = new AC();
+      master = actx.createGain();
+      master.gain.value = 0.5;
+      master.connect(actx.destination);
+      ready = true;
+    } catch (e) { actx = null; }
+    return actx;
+  }
+  function resume() {
+    if (!actx) ensure();
+    if (actx && actx.state === "suspended") { try { actx.resume(); } catch (e) {} }
+  }
+  function setMuted(m) {
+    muted = !!m;
+    if (master) { try { master.gain.value = m ? 0 : 0.5; } catch (e) {} }
+  }
+  function isMuted() { return muted; }
+  function tone(freq, dur, type, vol, slideTo) {
+    if (muted) return;
+    var a = ensure(); if (!a) return;
+    try {
+      var o = a.createOscillator(), g = a.createGain();
+      o.type = type || "sine";
+      o.frequency.setValueAtTime(freq, a.currentTime);
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), a.currentTime + dur);
+      g.gain.setValueAtTime(0.0001, a.currentTime);
+      g.gain.exponentialRampToValueAtTime(vol == null ? 0.16 : vol, a.currentTime + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + dur);
+      o.connect(g); g.connect(master);
+      o.start(); o.stop(a.currentTime + dur + 0.02);
+    } catch (e) {}
+  }
+  function noise(dur, vol, freq) {
+    if (muted) return;
+    var a = ensure(); if (!a) return;
+    try {
+      var n = Math.floor(a.sampleRate * dur), buf = a.createBuffer(1, n, a.sampleRate), d = buf.getChannelData(0);
+      for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+      var src = a.createBufferSource(); src.buffer = buf;
+      var f = a.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = freq || 900;
+      var g = a.createGain(); g.gain.value = vol == null ? 0.3 : vol;
+      src.connect(f); f.connect(g); g.connect(master); src.start();
+    } catch (e) {}
+  }
+  return {
+    resume: resume, setMuted: setMuted, isMuted: isMuted, ensure: ensure,
+    blip: function (speed) { tone(220 + clamp(speed, 0, 1) * 260, 0.07, "triangle", 0.05 + clamp(speed, 0, 1) * 0.07); },
+    splash: function () { noise(0.35, 0.28, 700); tone(180, 0.25, "sine", 0.1, 70); },
+    win: function () { tone(523, 0.12, "triangle", 0.12); setTimeout(function () { tone(784, 0.14, "triangle", 0.12); }, 90); setTimeout(function () { tone(1046, 0.22, "triangle", 0.11); }, 190); },
+    lose: function () { tone(190, 0.5, "sawtooth", 0.1, 60); },
+    ui: function () { tone(660, 0.06, "sine", 0.07); },
+    tick: function () { tone(1200, 0.03, "sine", 0.03); },
+    pick: function () { tone(880, 0.07, "sine", 0.1); setTimeout(function () { tone(1320, 0.09, "sine", 0.08); }, 55); },
+    gulp: function () { tone(300, 0.16, "sine", 0.13, 120); setTimeout(function () { tone(520, 0.12, "triangle", 0.09); }, 90); }
+  };
+})();
+/* ---------------- levels ----------------
+   Room space: chamber centred at 0,0, radius R=320. y grows downward.
+   wall/spike: centre x,y, size w,h, angle a (radians), optional spin (rad/s). */
+function BOX(x, y, w, h, a, spin) { return { x: x, y: y, w: w, h: h, a: a || 0, spin: spin || 0 }; }
+
+var LEVELS = [
+  { name: "First Drop", flood: 30, exit: { x: 0, y: -170 },
+    walls: [], spikes: [], path: [] },
+
+  { name: "Shelf", flood: 32, exit: { x: -150, y: -200 },
+    walls: [BOX(-70, -10, 420, 20)], spikes: [],
+    path: [[235, 90], [235, -165], [-150, -205]] },
+
+  { name: "Pillar", flood: 32, exit: { x: 0, y: -240 },
+    walls: [BOX(0, 0, 26, 260)], spikes: [],
+    path: [[215, 130], [215, -170], [0, -240]] },
+
+  { name: "Hook", flood: 32, exit: { x: -200, y: -240 },
+    walls: [BOX(-120, -80, 400, 20), BOX(80, 20, 20, 200)], spikes: [],
+    path: [[215, 30], [205, -150], [-200, -245]] },
+
+  { name: "Thread", flood: 34, exit: { x: 0, y: -250 },
+    walls: [BOX(-120, -140, 220, 18, 0.6), BOX(120, -140, 220, 18, -0.6)],
+    spikes: [BOX(0, 10, 90, 14)],
+    path: [[-150, -10], [-30, -55], [0, -115], [0, -250]] },
+
+  { name: "Crossroads", flood: 32, exit: { x: -200, y: -200 },
+    walls: [BOX(0, 0, 300, 20), BOX(0, 0, 20, 300)], spikes: [],
+    path: [[240, 60], [200, -205], [-200, -205]] },
+
+  { name: "Steps", flood: 34, exit: { x: -60, y: -250 },
+    walls: [BOX(-120, 60, 220, 18), BOX(60, -20, 240, 18), BOX(-100, -170, 240, 18)], spikes: [],
+    path: [[255, 110], [255, -230], [-60, -255]] },
+
+  { name: "Spinner", flood: 32, exit: { x: 0, y: -235 },
+    walls: [BOX(0, 0, 340, 18, 0, 0.45)], spikes: [],
+    path: [[0, -235]] },
+
+  { name: "Gauntlet", flood: 34, exit: { x: 0, y: -250 },
+    walls: [BOX(-140, 80, 18, 180), BOX(140, 80, 18, 180), BOX(0, -40, 220, 18)],
+    spikes: [BOX(-110, 215, 140, 14)],
+    path: [[235, 60], [235, -80], [0, -250]] },
+
+  { name: "Undertow", flood: 36, exit: { x: 0, y: -268 },
+    walls: [BOX(0, 60, 380, 18), BOX(-150, -95, 18, 190), BOX(150, -95, 18, 190)],
+    spikes: [BOX(0, -200, 170, 14)],
+    path: [[235, 120], [235, -240], [0, -268]] }
+];
+
+/* ---------------- game state ---------------- */
+var state = "title";           // title | play | win | lose | done
+var mode = "endless";          // endless | levels
+var score = 0;
+var RISE_BASE = 14;
+var riseRate = RISE_BASE;
+var bestEndless = null;
+try { bestEndless = JSON.parse(localStorage.getItem("undertow.endless") || "null"); } catch (e) { bestEndless = null; }
+var levelIndex = 0;
+var level = null;
+var ball = { x: 0, y: 0, vx: 0, vy: 0, rot: 0, squash: 0 };
+var gdir = { x: 0, y: 1 };     // gravity direction (unit)
+var gTarget = { x: 0, y: 1 };
+var gAngle = Math.PI / 2;      // smoothed gravity angle (radians, down = PI/2)
+
+function angLerp(a, b, t) {
+  var d = ((b - a + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  return a + d * t;
+}
+var levelTime = 0;
+var started = false;
+var waterY = 0;
+var submerge = 0;
+var food = null;        // the morsel: sits under the water, swallowing it buys time
+var foodTimer = 0.8;
+var foodEaten = 0;
+var foodFlash = 0;
+var trail = [];
+var particles = [];
+var shake = 0;
+var flash = 0;
+var runTime = 0;
+var bestKey = "undertow.best";
+var best = null;
+try { best = JSON.parse(localStorage.getItem(bestKey) || "null"); } catch (e) { best = null; }
+
+function nearBox(x, y, b, pad) {
+  var ca = Math.cos(b.a), sa = Math.sin(b.a);
+  var dx = x - b.x, dy = y - b.y;
+  var lx = dx * ca + dy * sa, ly = -dx * sa + dy * ca;
+  var cx = clamp(lx, -b.w / 2, b.w / 2), cy = clamp(ly, -b.h / 2, b.h / 2);
+  return len(lx - cx, ly - cy) < pad;
+}
+
+/* One endless chamber: a fresh layout and a new drain every time you score. */
+function reachable(walls, sx, sy, tx, ty) {
+  var CELL = 24, N = Math.ceil((2 * R) / CELL);
+  var seen = new Uint8Array(N * N);
+  function idx(ix, iy) { return iy * N + ix; }
+  function cellOf(x, y) {
+    return [clamp(Math.floor((x + R) / CELL), 0, N - 1), clamp(Math.floor((y + R) / CELL), 0, N - 1)];
+  }
+  function blocked(ix, iy) {
+    var cx = -R + (ix + 0.5) * CELL, cy = -R + (iy + 0.5) * CELL;
+    if (len(cx, cy) > R - BALL_R - 2) return true;
+    for (var i = 0; i < walls.length; i++) if (nearBox(cx, cy, walls[i], BALL_R + 5)) return true;
+    return false;
+  }
+  var s = cellOf(sx, sy), t = cellOf(tx, ty);
+  var q = [s], head = 0;
+  seen[idx(s[0], s[1])] = 1;
+  var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  while (head < q.length) {
+    var c = q[head++];
+    if (c[0] === t[0] && c[1] === t[1]) return true;
+    for (var d = 0; d < 4; d++) {
+      var nx = c[0] + dirs[d][0], ny = c[1] + dirs[d][1];
+      if (nx < 0 || ny < 0 || nx >= N || ny >= N) continue;
+      var k = idx(nx, ny);
+      if (seen[k]) continue;
+      seen[k] = 1;
+      if (blocked(nx, ny)) continue;
+      q.push([nx, ny]);
+    }
+  }
+  return false;
+}
+
+function clearLine(walls, sx, sy, tx, ty) {
+  var d = len(tx - sx, ty - sy), steps = Math.max(2, Math.ceil(d / 10));
+  for (var i = 1; i < steps; i++) {
+    var px = sx + (tx - sx) * i / steps, py = sy + (ty - sy) * i / steps;
+    for (var w = 0; w < walls.length; w++) if (nearBox(px, py, walls[w], BALL_R + 6)) return false;
+  }
+  return true;
+}
+
+function genLayout(n) {
+  var attempt, walls, spikes, exit, i, t;
+  for (attempt = 0; attempt < 12; attempt++) {
+    walls = []; spikes = [];
+    var count = Math.max(1, Math.min(1 + Math.floor(n / 2), 5) - (attempt > 7 ? 1 : 0));
+    for (i = 0; i < count; i++) {
+      for (t = 0; t < 12; t++) {
+        var b = BOX(rand(-150, 150), rand(-190, 30), rand(150, 270), 18, rand(0, Math.PI));
+        if (!nearBox(ball.x, ball.y, b, 66)) { walls.push(b); break; }
+      }
+    }
+    exit = { x: 0, y: -200, r: Math.max(17, 24 - n * 0.5) };
+    for (t = 0; t < 60; t++) {
+      var ang = rand(Math.PI * 1.06, Math.PI * 1.94), rr = rand(130, R - 70);
+      var ex = Math.cos(ang) * rr, ey = Math.sin(ang) * rr;
+      var ok = len(ex - ball.x, ey - ball.y) > 150;
+      for (i = 0; i < walls.length && ok; i++) if (nearBox(ex, ey, walls[i], 62)) ok = false;
+      if (ok) { exit.x = ex; exit.y = ey; break; }
+    }
+    if (!reachable(walls, ball.x, ball.y, exit.x, exit.y)) continue;
+    if (!clearLine(walls, ball.x, ball.y, exit.x, exit.y)) continue;
+    // hazards only once the run is underway, and never on the direct line to the drain
+    if (n >= 3 && Math.random() < Math.min(0.2 + n * 0.04, 0.55)) {
+      for (t = 0; t < 14; t++) {
+        var s = BOX(rand(-120, 120), rand(-150, 60), rand(60, 100), 14, rand(0, Math.PI));
+        if (nearBox(ball.x, ball.y, s, 80)) continue;
+        if (nearBox(exit.x, exit.y, s, 74)) continue;
+        if (!clearLine([s], ball.x, ball.y, exit.x, exit.y)) continue;
+        spikes.push(s); break;
+      }
+    }
+    return { walls: walls, spikes: spikes, exit: exit };
+  }
+  // fall back to an open chamber: never hand the player a blocked drain
+  var fa = rand(0, Math.PI * 2), fd = rand(160, 260);
+  return {
+    walls: [], spikes: [],
+    exit: {
+      x: clamp(ball.x + Math.cos(fa) * fd, -R + 90, R - 90),
+      y: clamp(ball.y + Math.sin(fa) * fd, -R + 90, R - 90),
+      r: Math.max(17, 24 - n * 0.5)
+    }
+  };
+}
+
+/* the morsel: always under the surface, deeper the longer you survive */
+function spawnFood() {
+  var depth = rand(80, 170) + Math.min(score * 6, 110);
+  var fy = Math.min(waterY + depth, R - 55);
+  for (var t = 0; t < 30; t++) {
+    var half = Math.sqrt(Math.max(0, (R - 55) * (R - 55) - fy * fy)) * 0.86;
+    var fx = rand(-half, half);
+    var ok = len(fx, fy) < R - 50;
+    for (var i = 0; i < level.walls.length && ok; i++) if (nearBox(fx, fy, level.walls[i], FOOD_R + 24)) ok = false;
+    for (var j = 0; j < level.spikes.length && ok; j++) if (nearBox(fx, fy, level.spikes[j], FOOD_R + 24)) ok = false;
+    if (len(fx - level.exit.x, fy - level.exit.y) < level.exit.r + 46) ok = false;
+    if (ok) { food = { x: fx, y: fy, r: FOOD_R, carried: false, depth: 0, wob: rand(0, 6.28) }; return true; }
+    fy = Math.min(fy + 18, R - 50);
+  }
+  food = { x: 0, y: Math.min(waterY + 120, R - 55), r: FOOD_R, carried: false, depth: 0, wob: 0 };
+  return false;
+}
+
+function canSpawnFood() { return waterY < R - 30; }
+
+function loadEndless(fresh) {
+  mode = "endless";
+  if (fresh) {
+    score = 0; riseRate = RISE_BASE;
+    ball.x = 0; ball.y = R - BALL_R - 2; ball.vx = 0; ball.vy = 0;
+    gdir.x = 0; gdir.y = 1; gTarget.x = 0; gTarget.y = 1; gAngle = Math.PI / 2;
+    levelTime = 0; runTime = 0; started = false; submerge = 0;
+    food = null; foodTimer = 0.8; foodEaten = 0; foodFlash = 0; ball.rot = 0; ball.squash = 0;
+    waterY = R + 260; trail = []; particles = []; shake = 0; flash = 0;
+  }
+  var L = genLayout(score);
+  level = { name: "Endless", flood: 0, exit: L.exit, walls: L.walls, spikes: L.spikes };
+  state = "play";
+}
+
+/* Reached the drain: score, give back some air, make the next one harder. */
+function nextDrain() {
+  score++;
+  spawnBurst(level.exit.x, level.exit.y, 34, "#7df3c5");
+  flash = 0.4;
+  Audio1.win();
+  riseRate = Math.min(RISE_BASE * (1 + 0.15 * score), 95);
+  waterY = Math.min(waterY + 210, 260);
+  var L = genLayout(score);
+  level.exit = L.exit;
+  level.walls = L.walls;
+  level.spikes = L.spikes;
+  if (!bestEndless || score > bestEndless.drains) {
+    bestEndless = { drains: score, time: runTime };
+    try { localStorage.setItem("undertow.endless", JSON.stringify(bestEndless)); } catch (e) {}
+  }
+}
+
+function loadLevel(i) {
+  mode = "levels";
+  levelIndex = clamp(i, 0, LEVELS.length - 1);
+  var L = LEVELS[levelIndex];
+  level = {
+    name: L.name,
+    flood: L.flood,
+    exit: { x: L.exit.x, y: L.exit.y, r: 24 },
+    walls: L.walls.map(function (w) { return BOX(w.x, w.y, w.w, w.h, w.a, w.spin); }),
+    spikes: L.spikes.map(function (w) { return BOX(w.x, w.y, w.w, w.h, w.a, w.spin); })
+  };
+  // the chamber is a bowl: the marble always rests at the bottom, so every level
+  // starts from the same spot - climb out before the water gets there
+  ball.x = 0; ball.y = R - BALL_R - 2; ball.vx = 0; ball.vy = 0;
+  gdir.x = 0; gdir.y = 1; gTarget.x = 0; gTarget.y = 1; gAngle = Math.PI / 2;
+  levelTime = 0;
+  started = false;
+  waterY = R + 260;
+  submerge = 0;
+  food = null; foodTimer = 0.8; foodEaten = 0; foodFlash = 0; ball.rot = 0; ball.squash = 0;
+  trail = []; particles = [];
+  shake = 0; flash = 0;
+}
+
+/* ---------------- physics ---------------- */
+function bounceAt(nx, ny) {
+  var vn = ball.vx * nx + ball.vy * ny;
+  if (vn <= 0) return 0;
+  // soft contacts just stop: no micro-bouncing, no jitter when you rest on a wall
+  var e = vn < REST_MIN ? 0 : WALL_BOUNCE;
+  if (vn > 210) ball.squash = Math.min(0.3, vn / 2400);
+  ball.vx -= (1 + e) * vn * nx;
+  ball.vy -= (1 + e) * vn * ny;
+  var tx = -ny, ty = nx;
+  var vt = ball.vx * tx + ball.vy * ty;
+  ball.vx -= vt * (1 - WALL_FRICTION) * tx;
+  ball.vy -= vt * (1 - WALL_FRICTION) * ty;
+  return Math.abs(vn);
+}
+
+/* returns true if the ball touched this oriented box */
+function resolveOBB(b) {
+  var ca = Math.cos(b.a), sa = Math.sin(b.a);
+  var dx = ball.x - b.x, dy = ball.y - b.y;
+  var lx = dx * ca + dy * sa;
+  var ly = -dx * sa + dy * ca;
+  var hw = b.w / 2, hh = b.h / 2;
+  var cx = clamp(lx, -hw, hw), cy = clamp(ly, -hh, hh);
+  var ddx = lx - cx, ddy = ly - cy;
+  var dist = len(ddx, ddy);
+  if (dist >= BALL_R) return false;
+  var nlx, nly, pen;
+  if (dist > 0.0001) {
+    nlx = ddx / dist; nly = ddy / dist; pen = BALL_R - dist;
+  } else {
+    // centre inside the box: push out along the shallowest axis
+    var ox = hw - Math.abs(lx), oy = hh - Math.abs(ly);
+    if (ox < oy) { nlx = lx < 0 ? -1 : 1; nly = 0; pen = ox + BALL_R; }
+    else { nlx = 0; nly = ly < 0 ? -1 : 1; pen = oy + BALL_R; }
+  }
+  // move ball out, in room space
+  var mx = nlx * ca - nly * sa;
+  var my = nlx * sa + nly * ca;
+  ball.x += mx * pen; ball.y += my * pen;
+  // bounceAt expects the normal pointing from the ball into the surface
+  bounceAt(-mx, -my);
+  return true;
+}
+
+function physicsStep(dt) {
+  // smooth the steering direction (angles, so a 180 flip sweeps instead of collapsing)
+  var k = 1 - Math.exp(-14 * dt);
+  var ta = Math.atan2(gTarget.y, gTarget.x);
+  gAngle = angLerp(gAngle, ta, k);
+  gdir.x = Math.cos(gAngle);
+  gdir.y = Math.sin(gAngle);
+
+  var wet = ball.y + BALL_R * 0.5 > waterY;
+  var g = wet ? GRAV * WATER_GRAV : GRAV;
+  ball.vx += gdir.x * g * dt;
+  ball.vy += gdir.y * g * dt;
+  var damp = Math.exp(-(ROLL_DAMP + (wet ? WATER_DRAG : 0)) * dt);
+  ball.vx *= damp; ball.vy *= damp;
+  ball.rot += (len(ball.vx, ball.vy) / BALL_R) * dt;
+  ball.squash = Math.max(0, ball.squash - dt * 2.2);
+  var sp = len(ball.vx, ball.vy);
+  if (sp > MAX_SPEED) { ball.vx = ball.vx / sp * MAX_SPEED; ball.vy = ball.vy / sp * MAX_SPEED; }
+  ball.x += ball.vx * dt;
+  ball.y += ball.vy * dt;
+
+  // chamber wall
+  var d = len(ball.x, ball.y), maxD = R - BALL_R;
+  if (d > maxD) {
+    var nx = ball.x / d, ny = ball.y / d;
+    ball.x = nx * maxD; ball.y = ny * maxD;
+    var hit = bounceAt(nx, ny);
+    if (hit > 90) { Audio1.blip(hit / MAX_SPEED); spawnSparks(ball.x, ball.y, -nx, -ny, 3); }
+  }
+
+  // gentle pull once you are close, so landing the drain feels good instead of fiddly
+  var ex = level.exit.x - ball.x, ey = level.exit.y - ball.y;
+  var ed = len(ex, ey);
+  if (ed < 66 && ed > 1) {
+    var pull = 780 * (1 - ed / 66);
+    ball.vx += ex / ed * pull * dt;
+    ball.vy += ey / ed * pull * dt;
+  }
+
+  for (var i = 0; i < level.walls.length; i++) {
+    if (resolveOBB(level.walls[i])) { /* soft */ }
+  }
+  for (var j = 0; j < level.spikes.length; j++) {
+    var s = level.spikes[j];
+    var ca = Math.cos(s.a), sa = Math.sin(s.a);
+    var dx = ball.x - s.x, dy = ball.y - s.y;
+    var lx = dx * ca + dy * sa, ly = -dx * sa + dy * ca;
+    var cx = clamp(lx, -s.w / 2, s.w / 2), cy = clamp(ly, -s.h / 2, s.h / 2);
+    if (len(lx - cx, ly - cy) < BALL_R * 0.9) { lose("spikes"); return; }
+  }
+  // rotating obstacles
+  for (var m = 0; m < level.walls.length; m++) {
+    var w = level.walls[m];
+    if (w.spin) w.a += w.spin * dt;
+  }
+}
+
+/* ---------------- effects ---------------- */
+function spawnSparks(x, y, nx, ny, n) {
+  for (var i = 0; i < n; i++) {
+    particles.push({
+      x: x, y: y,
+      vx: nx * rand(20, 90) + rand(-45, 45),
+      vy: ny * rand(20, 90) + rand(-45, 45),
+      life: rand(0.18, 0.45), max: 0.45, size: rand(1.2, 2.8),
+      col: "#9fe8ff", kind: "spark"
+    });
+  }
+}
+function spawnBurst(x, y, n, col) {
+  for (var i = 0; i < n; i++) {
+    var a = rand(0, Math.PI * 2), s = rand(40, 260);
+    particles.push({
+      x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: rand(0.4, 0.9), max: 0.9, size: rand(1.5, 3.4),
+      col: col || "#ffd479", kind: "spark"
+    });
+  }
+}
+function spawnBubble(x, y) {
+  particles.push({
+    x: x + rand(-8, 8), y: y, vx: rand(-12, 12), vy: rand(-70, -30),
+    life: rand(0.3, 0.7), max: 0.7, size: rand(1.5, 3), col: "#8fd8ff", kind: "bubble"
+  });
+}
+function updateParticles(dt) {
+  for (var i = particles.length - 1; i >= 0; i--) {
+    var p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    if (p.kind === "spark") { p.vy += 260 * dt; p.vx *= 0.97; p.vy *= 0.97; }
+    else { p.vy -= 30 * dt; }
+  }
+}
+
+/* ---------------- state changes ---------------- */
+function startEndless() {
+  loadEndless(true);
+  SDK.gameplayStart();
+}
+function startLevels() {
+  runTime = 0;
+  loadLevel(0);
+  state = "play";
+  SDK.gameplayStart();
+}
+function winLevel() {
+  state = "win";
+  flash = 0.5;
+  spawnBurst(level.exit.x, level.exit.y, 46, "#7df3c5");
+  Audio1.win();
+  SDK.happytime();
+  SDK.gameplayStop();
+  if (levelIndex >= LEVELS.length - 1) {
+    state = "done";
+    if (!best || runTime < best.time) {
+      best = { time: runTime, date: Date.now() };
+      try { localStorage.setItem(bestKey, JSON.stringify(best)); } catch (e) {}
+    }
+  }
+}
+var loseReason = "water";
+function lose(reason) {
+  if (state !== "play") return;
+  loseReason = reason || "water";
+  state = "lose";
+  shake = 18;
+  Audio1.lose();
+  SDK.gameplayStop();
+  if (reason === "water" || reason === "flooded") {
+    Audio1.splash();
+    for (var i = 0; i < 14; i++) spawnBubble(ball.x + rand(-40, 40), waterY + rand(0, 30));
+  } else {
+    spawnBurst(ball.x, ball.y, 24, "#ff8f7a");
+  }
+}
+function advance() {
+  Audio1.ui();
+  if (state === "title") startEndless();
+  else if (state === "win") { loadLevel(levelIndex + 1); state = "play"; SDK.gameplayStart(); }
+  else if (state === "lose") {
+    if (mode === "endless") loadEndless(true);
+    else { loadLevel(levelIndex); state = "play"; }
+    SDK.gameplayStart();
+  }
+  else if (state === "done") { state = "title"; }
+}
+
+/* ---------------- per-frame update ---------------- */
+function update(dt) {
+  if (state === "play") {
+    if (started) {
+      levelTime += dt;
+      runTime += dt;
+      // the tank fills once you start steering
+      if (mode === "endless") waterY -= riseRate * dt;
+      else waterY = (R + 140) - (levelTime / level.flood) * (2 * R + 280);
+    }
+    // never move more than half a ball per substep: no tunnelling through a wall at any speed
+    var sp0 = len(ball.vx, ball.vy);
+    var safe = sp0 > 1 ? (BALL_R * 0.5) / sp0 : STEP;
+    var steps = Math.max(1, Math.ceil(dt / Math.min(STEP, safe)));
+    steps = Math.min(steps, 40);
+    var sub = dt / steps;
+    for (var i = 0; i < steps && state === "play"; i++) {
+      physicsStep(sub);
+    }
+    if (state === "play") {
+      // submerged?
+      var underwater = ball.y + BALL_R * 0.5 > waterY;
+      if (underwater) {
+        submerge += dt;
+        if (Math.random() < 0.4) spawnBubble(ball.x, ball.y);
+        if (submerge > SUBMERGE_GRACE) lose("water");
+      } else submerge = Math.max(0, submerge - dt * AIR_RECOVER);
+
+      // the morsel: dive for it, carry it up, swallow it, the water drops
+      if (mode === "endless" && state === "play") {
+        if (!food) {
+          if (canSpawnFood()) {
+            foodTimer -= dt;
+            if (foodTimer <= 0) spawnFood();
+          }
+        } else if (!food.carried) {
+          if (len(ball.x - food.x, ball.y - food.y) < BALL_R + food.r + 2) {
+            food.carried = true;
+            food.depth = Math.max(0, waterY - ball.y);
+            Audio1.pick();
+            spawnBurst(food.x, food.y, 10, "#ffd479");
+          }
+        } else {
+          food.x = ball.x; food.y = ball.y;
+          if (ball.y + BALL_R * 0.5 < waterY) {
+            // swallowed: the deeper you had to go, the more room you buy back
+            var drop = clamp(60 + food.depth * 0.8, 80, 230);
+            waterY = Math.min(waterY + drop, R + 260);
+            foodEaten++;
+            foodFlash = 0.55;
+            submerge = Math.max(0, submerge - 0.5);
+            Audio1.gulp();
+            spawnBurst(ball.x, ball.y, 22, "#9fe8ff");
+            food = null;
+            foodTimer = 1.5;
+          }
+        }
+      }
+      if (waterY < -R) lose("flooded");
+      // reached the drain
+      if (state === "play" && len(ball.x - level.exit.x, ball.y - level.exit.y) < level.exit.r - 2) {
+        if (mode === "endless") nextDrain(); else winLevel();
+      }
+    }
+    // trail
+    trail.push({ x: ball.x, y: ball.y, t: 0 });
+    if (trail.length > 26) trail.shift();
+  }
+  for (var k = 0; k < trail.length; k++) trail[k].t += dt;
+  updateParticles(dt);
+  shake = Math.max(0, shake - dt * 60);
+  foodFlash = Math.max(0, foodFlash - dt * 1.6);
+  flash = Math.max(0, flash - dt * 2.2);
+  if (state === "win" || state === "done") {
+    // keep the win burst alive
+  }
+}
+
+/* ---------------- input ---------------- */
+var pointer = { active: false, ox: 0, oy: 0, x: 0, y: 0, id: null };
+var MUTE_BTN = { x: 0, y: 0, r: 22 };
+var LEVELS_BTN = { x: 0, y: 0, w: 0, h: 0 };
+
+function pointFromEvent(e) {
+  var r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+function onDown(e) {
+  e.preventDefault();
+  Audio1.resume();
+  var p = pointFromEvent(e);
+  // mute button
+  if (len(p.x - MUTE_BTN.x, p.y - MUTE_BTN.y) < MUTE_BTN.r + 8) {
+    toggleMute();
+    return;
+  }
+  if (state === "title" && p.x > LEVELS_BTN.x && p.x < LEVELS_BTN.x + LEVELS_BTN.w &&
+      p.y > LEVELS_BTN.y && p.y < LEVELS_BTN.y + LEVELS_BTN.h) {
+    Audio1.ui();
+    startLevels();
+    return;
+  }
+  if (state !== "play") { advance(); return; }
+  pointer.active = true; pointer.id = e.pointerId;
+  pointer.ox = p.x; pointer.oy = p.y; pointer.x = p.x; pointer.y = p.y;
+  updateSteer();
+}
+
+function onMove(e) {
+  if (!pointer.active) return;
+  e.preventDefault();
+  var p = pointFromEvent(e);
+  pointer.x = p.x; pointer.y = p.y;
+  updateSteer();
+}
+
+function updateSteer() {
+  var dx = pointer.x - pointer.ox, dy = pointer.y - pointer.oy;
+  var m = len(dx, dy);
+  if (m > 120) { // keep the stick in reach
+    pointer.ox = pointer.x - dx / m * 120;
+    pointer.oy = pointer.y - dy / m * 120;
+    dx = pointer.x - pointer.ox; dy = pointer.y - pointer.oy; m = len(dx, dy);
+  }
+  if (m < 12) return;
+  gTarget.x = dx / m; gTarget.y = dy / m;
+  started = true;
+}
+
+function onUp(e) {
+  pointer.active = false; pointer.id = null;
+}
+
+canvas.addEventListener("pointerdown", onDown, { passive: false });
+canvas.addEventListener("pointermove", onMove, { passive: false });
+canvas.addEventListener("pointerup", onUp, { passive: false });
+canvas.addEventListener("pointercancel", onUp, { passive: false });
+window.addEventListener("blur", function () { pointer.active = false; });
+
+window.addEventListener("keydown", function (e) {
+  var k = e.key;
+  if ([" ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].indexOf(k) >= 0) e.preventDefault();
+  Audio1.resume();
+  if (state !== "play") {
+    if (k === " " || k === "Enter" || k === "ArrowUp") advance();
+    return;
+  }
+  var ax = 0, ay = 0;
+  if (k === "ArrowLeft" || k === "a" || k === "A") ax = -1;
+  if (k === "ArrowRight" || k === "d" || k === "D") ax = 1;
+  if (k === "ArrowUp" || k === "w" || k === "W") ay = -1;
+  if (k === "ArrowDown" || k === "s" || k === "S") ay = 1;
+  if (ax || ay) { var m = len(ax, ay); gTarget.x = ax / m; gTarget.y = ay / m; started = true; }
+}, { passive: false });
+
+window.addEventListener("wheel", function (e) { e.preventDefault(); }, { passive: false });
+document.addEventListener("touchend", function () { Audio1.resume(); }, { passive: true });
+
+/* ---------------- layout ---------------- */
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = canvas.clientWidth || window.innerWidth;
+  H = canvas.clientHeight || window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  CX = W / 2; CY = H / 2 + H * 0.015;
+  SCALE = Math.min(W / (2 * R * 1.18), H / (2 * R * 1.24));
+  MUTE_BTN.x = W - 34; MUTE_BTN.y = H - 34;
+  var bw = Math.max(150, 190 * U()), bh = Math.max(42, 50 * U());
+  LEVELS_BTN.w = bw; LEVELS_BTN.h = bh;
+  LEVELS_BTN.x = (W - bw) / 2;
+  LEVELS_BTN.y = H - bh - Math.max(18, H * 0.035);
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", function () { setTimeout(resize, 120); });
+
+function U() { return clamp(SCALE * 1.15, 0.72, 1.9); }
+function font(size, weight) { return (weight || 600) + " " + Math.round(size * U()) + "px system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif"; }
+
+/* ---------------- drawing ---------------- */
+function drawBackground() {
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#071322");
+  g.addColorStop(0.55, "#04101d");
+  g.addColorStop(1, "#02080f");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // soft glow behind the chamber
+  var rg = ctx.createRadialGradient(CX, CY, 0, CX, CY, R * SCALE * 1.5);
+  rg.addColorStop(0, "rgba(56,189,248,0.10)");
+  rg.addColorStop(1, "rgba(56,189,248,0)");
+  ctx.fillStyle = rg;
+  ctx.fillRect(0, 0, W, H);
+
+  // faint caustic rings
+  ctx.save();
+  ctx.globalAlpha = 0.06;
+  ctx.strokeStyle = "#7fd9ff";
+  ctx.lineWidth = 1;
+  for (var i = 1; i <= 4; i++) {
+    ctx.beginPath();
+    ctx.arc(CX, CY, R * SCALE * (0.55 + i * 0.16), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawChamberBase() {
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.scale(SCALE, SCALE);
+  // inner glass
+  var rg = ctx.createRadialGradient(-60, -110, 20, 0, 0, R);
+  rg.addColorStop(0, "#0d2338");
+  rg.addColorStop(0.65, "#081827");
+  rg.addColorStop(1, "#050f1a");
+  ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2);
+  ctx.fillStyle = rg; ctx.fill();
+  ctx.restore();
+}
+
+function drawChamberContents() {
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.scale(SCALE, SCALE);
+  ctx.beginPath(); ctx.arc(0, 0, R - 1, 0, Math.PI * 2); ctx.clip();
+
+  // floor grid dots
+  ctx.fillStyle = "rgba(125,200,255,0.10)";
+  for (var gx = -R; gx <= R; gx += 40) {
+    for (var gy = -R; gy <= R; gy += 40) {
+      if (gx * gx + gy * gy > (R - 10) * (R - 10)) continue;
+      ctx.beginPath(); ctx.arc(gx, gy, 1.6, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // drain (exit)
+  var ex = level.exit.x, ey = level.exit.y, er = level.exit.r;
+  var pulse = 0.5 + 0.5 * Math.sin(nowMs() / 320);
+  var eg = ctx.createRadialGradient(ex, ey, 2, ex, ey, er * 2.6);
+  eg.addColorStop(0, "rgba(125,243,197," + (0.85) + ")");
+  eg.addColorStop(0.45, "rgba(80,220,180,0.28)");
+  eg.addColorStop(1, "rgba(80,220,180,0)");
+  ctx.fillStyle = eg;
+  ctx.beginPath(); ctx.arc(ex, ey, er * 2.6, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#7df3c5";
+  ctx.lineWidth = 3 + pulse * 1.6;
+  ctx.beginPath(); ctx.arc(ex, ey, er, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = "rgba(125,243,197,0.35)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(ex, ey, er + 7 + pulse * 3, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "rgba(5,20,18,0.9)";
+  ctx.beginPath(); ctx.arc(ex, ey, er - 3, 0, Math.PI * 2); ctx.fill();
+
+  // walls
+  for (var i = 0; i < level.walls.length; i++) {
+    var b = level.walls[i];
+    ctx.save();
+    ctx.translate(b.x, b.y); ctx.rotate(b.a);
+    ctx.fillStyle = "#15304a";
+    roundRect(-b.w / 2, -b.h / 2, b.w, b.h, 5);
+    ctx.fill();
+    ctx.fillStyle = "rgba(126,206,255,0.55)";
+    roundRect(-b.w / 2, -b.h / 2, b.w, Math.min(4, b.h * 0.35), 3);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(150,220,255,0.35)";
+    ctx.lineWidth = 1.2;
+    roundRect(-b.w / 2, -b.h / 2, b.w, b.h, 5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // spikes
+  for (var j = 0; j < level.spikes.length; j++) {
+    var s = level.spikes[j];
+    ctx.save();
+    ctx.translate(s.x, s.y); ctx.rotate(s.a);
+    var n = Math.max(2, Math.round(s.w / 18));
+    var step = s.w / n;
+    ctx.beginPath();
+    for (var t = 0; t < n; t++) {
+      var x0 = -s.w / 2 + t * step;
+      ctx.moveTo(x0, s.h / 2);
+      ctx.lineTo(x0 + step / 2, -s.h / 2 - 4);
+      ctx.lineTo(x0 + step, s.h / 2);
+      ctx.closePath();
+    }
+    ctx.fillStyle = "#ff7a63";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,200,190,0.75)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255,120,100,0.22)";
+    roundRect(-s.w / 2, s.h / 2 - 4, s.w, 6, 3);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // trail: a tapered fading line
+  ctx.lineCap = "round";
+  for (var k = 1; k < trail.length; k++) {
+    var a = k / trail.length;
+    ctx.strokeStyle = "rgba(255,206,120," + (a * 0.30).toFixed(3) + ")";
+    ctx.lineWidth = BALL_R * 1.5 * a;
+    ctx.beginPath();
+    ctx.moveTo(trail[k - 1].x, trail[k - 1].y);
+    ctx.lineTo(trail[k].x, trail[k].y);
+    ctx.stroke();
+  }
+
+  // the morsel, sitting in the dark under the surface
+  if (food && !food.carried) {
+    var fp = 0.5 + 0.5 * Math.sin(nowMs() / 240 + (food.wob || 0));
+    var fg = ctx.createRadialGradient(food.x, food.y, 1, food.x, food.y, food.r * 3.4);
+    fg.addColorStop(0, "rgba(255,214,140,0.95)");
+    fg.addColorStop(0.35, "rgba(255,170,70,0.45)");
+    fg.addColorStop(1, "rgba(255,150,60,0)");
+    ctx.fillStyle = fg;
+    ctx.beginPath(); ctx.arc(food.x, food.y, food.r * 3.4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffd06a";
+    ctx.beginPath(); ctx.arc(food.x, food.y, food.r, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(255,246,220," + (0.55 + 0.35 * fp).toFixed(2) + ")";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(food.x, food.y, food.r + 2.5 + fp * 2, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // ball
+  var glow = ctx.createRadialGradient(ball.x, ball.y, 2, ball.x, ball.y, BALL_R * 3.2);
+  glow.addColorStop(0, "rgba(255,206,120,0.34)");
+  glow.addColorStop(1, "rgba(255,206,120,0)");
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R * 3.2, 0, Math.PI * 2); ctx.fill();
+  var sq = ball.squash || 0;
+  var spd = len(ball.vx, ball.vy) || 1;
+  var ax = 1 + sq * 0.5, ay = 1 - sq * 0.35;
+  ctx.save();
+  ctx.translate(ball.x, ball.y);
+  ctx.rotate(Math.atan2(ball.vy, ball.vx));
+  ctx.scale(ax, ay);
+  var bg = ctx.createRadialGradient(-5, -6, 1, 0, 0, BALL_R);
+  bg.addColorStop(0, "#fff6dd");
+  bg.addColorStop(0.5, "#ffd479");
+  bg.addColorStop(1, "#e08a2a");
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(0, 0, BALL_R, 0, Math.PI * 2); ctx.fill();
+  // a dimple that turns as the ball rolls, so travel reads as rolling not sliding
+  ctx.rotate(ball.rot || 0);
+  ctx.fillStyle = "rgba(150,78,18,0.5)";
+  ctx.beginPath(); ctx.arc(BALL_R * 0.42, 0, BALL_R * 0.24, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255,255,255,0.5)";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2); ctx.stroke();
+
+  // carried morsel rides on the ball
+  if (food && food.carried) {
+    ctx.fillStyle = "#ffd06a";
+    ctx.beginPath(); ctx.arc(ball.x + BALL_R * 0.72, ball.y - BALL_R * 0.72, food.r * 0.78, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(255,246,220,0.8)";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.arc(ball.x + BALL_R * 0.72, ball.y - BALL_R * 0.72, food.r * 0.78, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // air ring: your dive budget, drawn around the ball
+  if (state === "play" && submerge > 0.05) {
+    var frac = clamp(1 - submerge / SUBMERGE_GRACE, 0, 1);
+    ctx.strokeStyle = "rgba(10,25,40,0.55)";
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R + 9, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = frac > 0.45 ? "rgba(140,235,255,0.95)" : "rgba(255,120,100,0.95)";
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R + 9, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac); ctx.stroke();
+  }
+
+  // gravity cue
+  if (state === "play") {
+    ctx.strokeStyle = "rgba(255,212,121,0.30)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(ball.x + gdir.x * (BALL_R + 6), ball.y + gdir.y * (BALL_R + 6));
+    ctx.lineTo(ball.x + gdir.x * (BALL_R + 26), ball.y + gdir.y * (BALL_R + 26));
+    ctx.stroke();
+  }
+
+  // particles
+  for (var q = 0; q < particles.length; q++) {
+    var pp = particles[q];
+    ctx.globalAlpha = clamp(pp.life / pp.max, 0, 1);
+    ctx.fillStyle = pp.col;
+    ctx.beginPath(); ctx.arc(pp.x, pp.y, pp.size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawChamberRim() {
+  ctx.save();
+  ctx.translate(CX, CY);
+  ctx.scale(SCALE, SCALE);
+  ctx.strokeStyle = "rgba(125,215,255,0.85)";
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = "rgba(20,60,90,0.9)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 0, R + 4, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+}
+
+function drawFoodFlash() {
+  if (!foodFlash) return;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, foodFlash);
+  var wy = CY + waterY * SCALE;
+  var g = ctx.createLinearGradient(0, wy - 90 * SCALE, 0, wy + 40 * SCALE);
+  g.addColorStop(0, "rgba(140,235,255,0)");
+  g.addColorStop(0.7, "rgba(140,235,255,0.30)");
+  g.addColorStop(1, "rgba(140,235,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, wy - 90 * SCALE, W, 130 * SCALE);
+  ctx.restore();
+}
+
+function drawWater() {
+  var wy = CY + waterY * SCALE;
+  if (wy > H + 40) return;
+  ctx.save();
+  // body
+  var g = ctx.createLinearGradient(0, wy, 0, H);
+  g.addColorStop(0, "rgba(48,150,205,0.42)");
+  g.addColorStop(0.35, "rgba(20,90,140,0.55)");
+  g.addColorStop(1, "rgba(6,32,54,0.80)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  var t = nowMs() / 900;
+  ctx.moveTo(0, wy);
+  for (var x = 0; x <= W; x += 12) {
+    ctx.lineTo(x, wy + Math.sin(x / 90 + t) * 2.2 + Math.sin(x / 37 - t * 1.3) * 1.2);
+  }
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
+  ctx.fill();
+  // surface line
+  ctx.strokeStyle = "rgba(160,235,255,0.9)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, wy);
+  for (var x2 = 0; x2 <= W; x2 += 12) {
+    ctx.lineTo(x2, wy + Math.sin(x2 / 90 + t) * 2.2 + Math.sin(x2 / 37 - t * 1.3) * 1.2);
+  }
+  ctx.stroke();
+  // glow under the surface
+  var gg = ctx.createLinearGradient(0, wy, 0, wy + 60);
+  gg.addColorStop(0, "rgba(120,220,255,0.18)");
+  gg.addColorStop(1, "rgba(120,220,255,0)");
+  ctx.fillStyle = gg;
+  ctx.fillRect(0, wy, W, 60);
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  var rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+/* ---------------- mute + SDK ---------------- */
+var userMuted = false, sdkMuted = false;
+try { userMuted = localStorage.getItem("undertow.muted") === "1"; } catch (e) {}
+function applyMute() { Audio1.setMuted(userMuted || sdkMuted); }
+function toggleMute() {
+  userMuted = !userMuted;
+  try { localStorage.setItem("undertow.muted", userMuted ? "1" : "0"); } catch (e) {}
+  applyMute();
+  if (!userMuted) Audio1.ui();
+}
+applyMute();
+
+var SDK = (function () {
+  var api = null, ready = false;
+  function boot() {
+    var h = location.hostname || "";
+    if (!/(^|\.)crazygames\.com$/.test(h)) return;
+    try {
+      var s = document.createElement("script");
+      s.src = "https://sdk.crazygames.com/crazygames-sdk-v2.js";
+      s.onload = function () {
+        try {
+          api = window.CrazyGames && window.CrazyGames.SDK;
+          if (!api) return;
+          ready = true;
+          if (api.game && api.game.settings && api.game.settings.muteAudio) { sdkMuted = true; applyMute(); }
+          if (api.game && api.game.addSettingsChangeListener) {
+            api.game.addSettingsChangeListener(function (st) {
+              if (!st) return;
+              sdkMuted = !!st.muteAudio;
+              applyMute();
+            });
+          }
+        } catch (e) {}
+      };
+      document.head.appendChild(s);
+    } catch (e) {}
+  }
+  function safe(fn) { try { if (ready && api) fn(api); } catch (e) {} }
+  return {
+    boot: boot,
+    gameplayStart: function () { safe(function (a) { if (a.game && a.game.gameplayStart) a.game.gameplayStart(); }); },
+    gameplayStop: function () { safe(function (a) { if (a.game && a.game.gameplayStop) a.game.gameplayStop(); }); },
+    happytime: function () { safe(function (a) { if (a.game && a.game.happytime) a.game.happytime(); }); }
+  };
+})();
+
+/* ---------------- text helpers ---------------- */
+function text(str, x, y, size, col, weight, align) {
+  ctx.font = font(size, weight);
+  ctx.fillStyle = col;
+  ctx.textAlign = align || "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+function dim(alpha) {
+  ctx.fillStyle = "rgba(3,9,16," + alpha + ")";
+  ctx.fillRect(0, 0, W, H);
+}
+function prompt(str, y) {
+  var a = 0.72 + 0.28 * Math.sin(nowMs() / 380);
+  text(str, CX, y, 26, "rgba(200,240,255," + a.toFixed(3) + ")", 700);
+}
+function fmt(t) {
+  var m = Math.floor(t / 60), s = t - m * 60;
+  return m > 0 ? (m + ":" + (s < 10 ? "0" : "") + s.toFixed(1)) : s.toFixed(1) + "s";
+}
+
+/* ---------------- HUD ---------------- */
+function drawHUD() {
+  var pad = Math.max(16, Math.min(W, H) * 0.035);
+  var s = U();
+  if (mode === "endless") {
+    text("DRAINS", pad, pad + 2, 15, "rgba(150,205,235,0.85)", 700, "left");
+    text(String(score), pad - 1, pad + 20 + 22 * s, 44, "#eaf7ff", 800, "left");
+    text(fmt(runTime), W - pad, pad + 2, 22, "rgba(200,240,255,0.9)", 700, "right");
+    var bs = bestEndless || { drains: 0 };
+    text("BEST " + bs.drains, W - pad, pad + 30, 15, "rgba(125,243,197,0.95)", 700, "right");
+  } else {
+    text("LEVEL " + (levelIndex + 1) + " / " + LEVELS.length, pad, pad, 17, "rgba(150,205,235,0.85)", 700, "left");
+    text(level.name, pad, pad + 26 * U() + 6, 26, "#e8f6ff", 700, "left");
+    text(fmt(levelTime), W - pad, pad + 2, 22, "rgba(200,240,255,0.9)", 700, "right");
+  }
+
+  // mute glyph
+  ctx.save();
+  ctx.translate(MUTE_BTN.x, MUTE_BTN.y);
+  ctx.strokeStyle = "rgba(160,215,245,0.75)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-7, -3); ctx.lineTo(-3, -3); ctx.lineTo(3, -8); ctx.lineTo(3, 8); ctx.lineTo(-3, 3); ctx.lineTo(-7, 3); ctx.closePath();
+  ctx.stroke();
+  if (Audio1.isMuted()) {
+    ctx.strokeStyle = "rgba(255,120,110,0.95)";
+    ctx.beginPath(); ctx.moveTo(7, -7); ctx.lineTo(15, 7); ctx.moveTo(15, -7); ctx.lineTo(7, 7); ctx.stroke();
+  } else {
+    ctx.beginPath(); ctx.arc(6, 0, 7, -0.8, 0.8); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawJoystick() {
+  if (!pointer.active) return;
+  ctx.save();
+  ctx.globalAlpha = 0.5;
+  ctx.strokeStyle = "rgba(140,220,255,0.55)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(pointer.ox, pointer.oy, 54, 0, Math.PI * 2); ctx.stroke();
+  var dx = pointer.x - pointer.ox, dy = pointer.y - pointer.oy, m = len(dx, dy) || 1;
+  ctx.fillStyle = "rgba(190,238,255,0.75)";
+  ctx.beginPath(); ctx.arc(pointer.x, pointer.y, 18, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "rgba(10,30,45,0.85)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(pointer.x, pointer.y);
+  ctx.lineTo(pointer.x + dx / m * 13, pointer.y + dy / m * 13);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawHint() {
+  var t = mode === "endless" ? runTime : levelTime;
+  if (state !== "play" || t > 5) return;
+  if (mode !== "endless" && levelIndex !== 0) return;
+  var a = clamp((5 - t) / 1.2, 0, 1) * 0.85;
+  var hy = CY + R * SCALE * 0.62;
+  text("drag anywhere to steer", CX, hy, 20, "rgba(190,232,255," + a.toFixed(3) + ")", 600);
+}
+
+/* ---------------- overlays ---------------- */
+function drawTitle() {
+  dim(0.55);
+  var s = U();
+  var by = LEVELS_BTN.y;
+  var promptY = by - 46 * s;
+  var bestY = promptY - 44 * s;
+  var line2Y = bestY - 42 * s;
+  var line1Y = line2Y - 26 * s;
+  var diagY = line1Y - 72 * s;
+  var subY = diagY - 86 * s;
+  var titleY = subY - 54 * s;
+
+  text("UNDERTOW", CX, titleY, 74, "#eaf7ff", 800);
+
+  var sub = "Endless escape. The water never stops.";
+  ctx.font = font(22, 500);
+  if (ctx.measureText(sub).width > W * 0.88) {
+    text("Endless escape.", CX, subY - 13 * s, 22, "rgba(175,220,245,0.92)", 500);
+    text("The water never stops.", CX, subY + 13 * s, 22, "rgba(175,220,245,0.92)", 500);
+  } else {
+    text(sub, CX, subY, 22, "rgba(175,220,245,0.92)", 500);
+  }
+
+  ctx.save();
+  ctx.translate(CX, diagY);
+  ctx.strokeStyle = "rgba(140,215,255,0.5)";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(0, 0, 44 * s, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = "#ffd479";
+  ctx.beginPath(); ctx.arc(0, 0, 9 * s, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "rgba(255,212,121,0.85)";
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -32 * s); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-7 * s, -24 * s); ctx.lineTo(0, -34 * s); ctx.lineTo(7 * s, -24 * s); ctx.stroke();
+  ctx.restore();
+
+  text("Drag anywhere to tilt gravity toward your finger.", CX, line1Y, 21, "rgba(185,225,245,0.9)", 500);
+  text("Reach the drain. It moves. The water keeps rising.", CX, line2Y, 21, "rgba(185,225,245,0.9)", 500);
+  if (bestEndless) text("Best: " + bestEndless.drains + " drains", CX, bestY, 18, "rgba(125,243,197,0.85)", 600);
+  prompt("TAP TO PLAY", promptY);
+
+  // secondary: the ten hand-made chambers
+  roundRect(LEVELS_BTN.x, LEVELS_BTN.y, LEVELS_BTN.w, LEVELS_BTN.h, 10);
+  ctx.strokeStyle = "rgba(150,215,245,0.55)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  text("LEVELS  ·  " + LEVELS.length, CX, LEVELS_BTN.y + LEVELS_BTN.h / 2, 19, "rgba(185,225,245,0.9)", 700);
+}
+
+function drawWin() {
+  dim(0.5);
+  var s = U();
+  text("CLEARED", CX, CY - 40 * s, 62, "#7df3c5", 800);
+  text(level.name + "  ·  " + fmt(levelTime), CX, CY + 22 * s, 24, "rgba(220,245,255,0.92)", 600);
+  prompt(levelIndex >= LEVELS.length - 1 ? "TAP TO FINISH" : "TAP FOR NEXT LEVEL", CY + 96 * s);
+}
+
+function drawLose(reason) {
+  dim(0.55);
+  var s = U();
+  var msg = reason === "spikes" ? "IMPALED" : (reason === "flooded" ? "THE WATER WON" : "SWEPT AWAY");
+  text(msg, CX, CY - 56 * s, 54, "#ff9b86", 800);
+  if (mode === "endless") {
+    text(score + (score === 1 ? " drain" : " drains") + "  ·  " + fmt(runTime), CX, CY + 4 * s, 26, "rgba(225,245,255,0.95)", 700);
+    if (bestEndless) text("Best: " + bestEndless.drains + " drains", CX, CY + 42 * s, 18, "rgba(125,243,197,0.9)", 600);
+  } else {
+    text(level.name + "  ·  " + fmt(levelTime), CX, CY + 4 * s, 23, "rgba(220,245,255,0.9)", 600);
+  }
+  prompt("TAP TO RETRY", CY + 100 * s);
+}
+
+function drawDone() {
+  dim(0.62);
+  var s = U();
+  text("YOU ESCAPED", CX, CY - 60 * s, 66, "#7df3c5", 800);
+  text("All " + LEVELS.length + " chambers cleared in " + fmt(runTime), CX, CY + 8 * s, 24, "rgba(225,245,255,0.95)", 600);
+  if (best) text("Best run: " + fmt(best.time), CX, CY + 46 * s, 20, "rgba(125,243,197,0.9)", 600);
+  prompt("TAP TO RETURN", CY + 110 * s);
+}
+
+function drawDanger() {
+  if (state !== "play") return;
+  var gap = waterY - (ball.y + BALL_R);
+  if (gap < 55 && gap > -40) {
+    var a = clamp(1 - gap / 55, 0, 1) * 0.30;
+    var g = ctx.createLinearGradient(0, H, 0, H * 0.55);
+    g.addColorStop(0, "rgba(255,70,60," + a.toFixed(3) + ")");
+    g.addColorStop(1, "rgba(255,70,60,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+/* ---------------- render ---------------- */
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawBackground();
+
+  var sx = 0, sy = 0;
+  if (shake > 0) { sx = rand(-shake, shake) * 0.4; sy = rand(-shake, shake) * 0.4; }
+  ctx.save();
+  ctx.translate(sx, sy);
+  if (level) {
+    drawChamberBase();
+    if (state !== "title") drawChamberContents();
+    drawChamberRim();
+    if (state === "play" || state === "win" || state === "lose") drawWater();
+    drawFoodFlash();
+    drawDanger();
+  }
+  ctx.restore();
+
+  if (state === "play" || state === "win" || state === "lose") {
+    drawHUD();
+    drawHint();
+    drawJoystick();
+  }
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(125,243,197," + (flash * 0.5).toFixed(3) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (state === "title") drawTitle();
+  else if (state === "win") drawWin();
+  else if (state === "lose") drawLose(loseReason);
+  else if (state === "done") drawDone();
+}
+
+/* ---------------- main loop ---------------- */
+var last = nowMs();
+function frame() {
+  var t = nowMs();
+  var dt = (t - last) / 1000;
+  last = t;
+  if (!(dt > 0)) dt = 0;
+  if (dt > 0.05) dt = 0.05;      // tab was backgrounded: do not fast-forward
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+
+/* ---------------- test hooks ---------------- */
+window.__ut = {
+  get state() { return state; },
+  get levelIndex() { return levelIndex; },
+  get levelName() { return level ? level.name : null; },
+  get ball() { return { x: ball.x, y: ball.y, vx: ball.vx, vy: ball.vy }; },
+  get waterY() { return waterY; },
+  get gdir() { return { x: gdir.x, y: gdir.y }; },
+  get gtarget() { return { x: gTarget.x, y: gTarget.y }; },
+  step: function (n) { for (var i = 0; i < (n || 1); i++) update(1 / 60); },
+  get submerge() { return submerge; },
+  get time() { return levelTime; },
+  get levels() { return LEVELS.length; },
+  start: function () { if (state === "title") advance(); },
+  get score() { return score; },
+  get food() { return food ? { x: food.x, y: food.y, carried: food.carried, depth: food.depth } : null; },
+  get air() { return +submerge.toFixed(3); },
+  get eaten() { return foodEaten; },
+  setFood: function (x, y) { food = { x: x, y: y, r: FOOD_R, carried: false, depth: 0, wob: 0 }; },
+  clearFood: function () { food = null; },
+  spawnFood: function () { return spawnFood(); },
+  exitInfo: function () { return { x: level.exit.x, y: level.exit.y, r: level.exit.r, walls: level.walls.length, spikes: level.spikes.length }; },
+  get mode() { return mode; },
+  get best() { return bestEndless; },
+  endless: function () { loadEndless(true); },
+  levels: function () { startLevels(); },
+  // play the endless mode with a greedy steering bot
+  autoEndless: function (maxSeconds) {
+    var limit = maxSeconds || 180, t = 0;
+    if (state !== "play") loadEndless(true);
+    started = true;
+    while (state === "play" && t < limit) {
+      var dd = len(level.exit.x - ball.x, level.exit.y - ball.y);
+      var lead = dd < 130 ? 0.36 : 0.14;
+      var dx = (level.exit.x - ball.vx * lead) - ball.x;
+      var dy = (level.exit.y - ball.vy * lead) - ball.y;
+      var m = len(dx, dy) || 1;
+      gTarget.x = dx / m; gTarget.y = dy / m;
+      update(1 / 60); t += 1 / 60;
+    }
+    return { state: state, score: score, time: +runTime.toFixed(1), t: +t.toFixed(1) };
+  },
+  goto: function (i) { loadLevel(i); state = "play"; },
+  steer: function (x, y) { gTarget.x = x; gTarget.y = y; started = true; },
+  tap: function () { advance(); },
+  // waypoint bot: follows the level's test route, reports the outcome
+  follow: function (maxSeconds) {
+    var limit = maxSeconds || 90, t = 0;
+    var path = (LEVELS[levelIndex].path || []).slice();
+    var wi = 0;
+    started = true;
+    if (state !== "play") return { result: state, t: 0 };
+    while (state === "play" && t < limit) {
+      var tx = wi < path.length ? path[wi][0] : level.exit.x;
+      var ty = wi < path.length ? path[wi][1] : level.exit.y;
+      var dx = (tx - ball.vx * 0.18) - ball.x, dy = (ty - ball.vy * 0.18) - ball.y;
+      var m = len(dx, dy) || 1;
+      if (wi < path.length && len(tx - ball.x, ty - ball.y) < 46) { wi++; continue; }
+      gTarget.x = dx / m; gTarget.y = dy / m;
+      update(1 / 60); t += 1 / 60;
+    }
+    return { result: state, t: levelTime, wi: wi, of: path.length, ball: { x: Math.round(ball.x), y: Math.round(ball.y) } };
+  },
+  // greedy bot: hold gravity toward the drain, report the outcome
+  autoplay: function (maxSeconds) {
+    var limit = maxSeconds || 60, t = 0;
+    if (state !== "play") return { result: state, t: 0 };
+    started = true;
+    while (state === "play" && t < limit) {
+      var dx = level.exit.x - ball.x, dy = level.exit.y - ball.y;
+      var m = len(dx, dy) || 1;
+      gTarget.x = dx / m; gTarget.y = dy / m;
+      update(1 / 60); t += 1 / 60;
+    }
+    return { result: state, t: levelTime, ball: { x: ball.x, y: ball.y } };
+  }
+};
+
+/* ---------------- boot ---------------- */
+resize();
+loadLevel(0);
+mode = "endless";
+SDK.boot();
+var qs = location.search;
+if (/[?&]level=(\d+)/.test(qs)) { loadLevel(parseInt(RegExp.$1, 10)); state = "play"; }
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
